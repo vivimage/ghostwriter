@@ -255,6 +255,27 @@ pub fn text_for_tablet_lists(text: &str) -> String {
     typed.join("\n")
 }
 
+/// As much of a text that is still arriving as can be typed already, with its lists
+/// rewritten as `text_for_tablet_lists` does.
+///
+/// What a line turns into depends on how it starts, so the last line is held back
+/// while it could still turn out to be a list item: while it is empty, or only the
+/// beginning of a marker. Each result starts with the one before it.
+pub fn text_for_tablet_lists_so_far(text: &str) -> String {
+    let last_line_start = text.rfind('\n').map_or(0, |newline| newline + 1);
+    let last_line = &text[last_line_start..];
+
+    let digits = last_line.bytes().take_while(u8::is_ascii_digit).count();
+    let could_be_a_number = digits > 0 && matches!(&last_line[digits..], "" | ".");
+    let could_be_a_bullet = matches!(last_line, "-" | "*" | "•" | "–" | "—" | "−");
+
+    if last_line.is_empty() || could_be_a_number || could_be_a_bullet {
+        text_for_tablet_lists(&text[..last_line_start])
+    } else {
+        text_for_tablet_lists(text)
+    }
+}
+
 pub struct Keyboard {
     device: Option<VirtualDevice>,
     /// The key for each character, and whether it needs shift
@@ -644,5 +665,38 @@ mod tests {
         );
         // Plain ASCII is typed exactly as before
         assert_eq!(keyboard.keys_for("Hi, there. [x]", true), keyboard.keys_for("Hi, there. [x]", false));
+    }
+
+    #[test]
+    fn a_text_that_is_still_arriving_is_typed_in_step() {
+        // Plain text is not held back
+        assert_eq!(text_for_tablet_lists_so_far("Hello wor"), "Hello wor");
+        // The start of a line is, while it could still be a marker
+        assert_eq!(text_for_tablet_lists_so_far("1. a\n2"), "1. a");
+        assert_eq!(text_for_tablet_lists_so_far("1. a\n2."), "1. a");
+        assert_eq!(text_for_tablet_lists_so_far("1. a\n2. b"), "1. a\nb");
+        assert_eq!(text_for_tablet_lists_so_far("1. a\n20 "), "1. a\n\n20 ");
+
+        // However the text is cut, what can be typed only ever grows, up to the whole
+        let texts = [
+            "Intro:\n1. a\n2. b\n\nOutro",
+            "1. a\n\n2. b\n\n3. c\n\nOutro\n",
+            "- a\n- b\n1. c\n2. d\nEnd",
+            "20 apples\n1. a\n   note\n2. b",
+            "• один\n• два\n\n— и всё",
+            "plain text\n\nwith two paragraphs",
+        ];
+        for text in texts {
+            let mut typed = String::new();
+            for end in (0..=text.len()).filter(|&end| text.is_char_boundary(end)) {
+                let so_far = text_for_tablet_lists_so_far(&text[..end]);
+                assert!(so_far.starts_with(&typed), "{so_far:?} does not carry on from {typed:?}");
+                typed = so_far;
+            }
+            assert!(
+                text_for_tablet_lists(text).starts_with(&typed),
+                "{typed:?} is not the start of the whole of {text:?}"
+            );
+        }
     }
 }
