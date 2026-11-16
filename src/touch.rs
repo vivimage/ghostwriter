@@ -431,7 +431,13 @@ impl Touch {
     }
 
     pub async fn tap_middle_bottom(&mut self) -> Result<()> {
-        self.touch_start((384, 1023)).await?; // middle bottom
+        self.tap_row(1023).await
+    }
+
+    /// Tap the middle of a row of the virtual page. With a keyboard attached, the
+    /// tablet puts the text cursor on a row that is tapped.
+    pub async fn tap_row(&mut self, row: i32) -> Result<()> {
+        self.touch_start((384, row)).await?;
         sleep(Duration::from_millis(100)).await;
         self.touch_stop().await?;
         Ok(())

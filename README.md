@@ -96,6 +96,24 @@ Later sources override earlier ones: built-in defaults → `~/.ghostwriter.toml`
 
 * `--save-config` - Write the current combined settings to `~/.ghostwriter.toml` and exit
 
+### MCP servers (Anthropic)
+
+Ghostwriter can let Claude use tools from remote [MCP](https://modelcontextprotocol.io) servers. Anthropic connects to the servers, so nothing extra runs on the tablet, but a server has to be reachable at a public `https://` address. List them in `~/.ghostwriter.toml`:
+
+```toml
+[[mcp_servers]]
+name = "deepwiki"
+url = "https://mcp.deepwiki.com/mcp"
+
+[[mcp_servers]]
+name = "notes"
+url = "https://example.com/mcp"
+token_env = "NOTES_MCP_TOKEN"   # access token, read from the environment (or `.env`); `token = "..."` also works
+tools = ["search", "read"]      # offer only these tools; leave out to offer all of them
+```
+
+Ghostwriter acts on what you write without asking first, so for a server that can change things, list only the tools you are happy for it to call.
+
 ### Run in the background
 
 To run in the background, start it (on the remarkable) with `nohup`:

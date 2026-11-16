@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::prelude::*;
 use log::{debug, info};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ use crate::device::FullSpeed;
 use crate::embedded_assets::{for_colour_display, load_config};
 use crate::keyboard::Keyboard;
 use crate::llm_engine::{LLMEngine, ModelExecutionStatus};
+use crate::placement::{changed_bands, enters_needed, lowest_content_row, row_to_tap, Ink};
 use crate::screenshot::Screenshot;
 use crate::segmenter::ImageAnalyzer;
 use crate::simulation::SimulationConfig;
@@ -256,7 +257,9 @@ pub async fn progress_task(
             // Add dots for thinking state
             _ = sleep(Duration::from_millis(500)) => {
                 if matches!(current_state, ProgressState::LlmState(ModelExecutionStatus::LlmProcessing)) {
-                    if let Ok(mut kb) = keyboard.lock() {
+                    // Not while the answer is being typed: waiting for the keyboard here
+                    // would put the dot after the answer, where nothing erases it.
+                    if let Ok(mut kb) = keyboard.try_lock() {
                         let _ = kb.progress(".");
                     }
                 }
@@ -267,6 +270,77 @@ pub async fn progress_task(
     Ok(())
 }
 
+/// Typed to see which line the text cursor is on, and erased again straight away
+const CURSOR_MARKER: &str = "Tg";
+
+/// The most blank lines put in front of an answer in one go
+const MAX_ENTERS: u32 = 40;
+
+/// The screen as it is now
+fn screenshot_now(screenshot: &mut Screenshot) -> Result<Ink> {
+    screenshot.take_screenshot()?;
+    Ok(Ink::from_image(screenshot.pixels().context("the screenshot has no pixels")?))
+}
+
+/// The screen with the cursor marker typed. The marker is erased again afterwards.
+async fn screenshot_with_marker(keyboard: &Arc<Mutex<Keyboard>>, screenshot: &mut Screenshot) -> Result<Ink> {
+    let lock = || keyboard.lock().map_err(|_| anyhow::anyhow!("keyboard lock poisoned"));
+
+    lock()?.string_to_keypresses(CURSOR_MARKER)?;
+    // Give the tablet a moment to draw it
+    sleep(Duration::from_millis(150)).await;
+    let marked = screenshot_now(screenshot);
+    lock()?.string_to_keypresses(&"\x08".repeat(CURSOR_MARKER.len()))?;
+    sleep(Duration::from_millis(100)).await;
+    marked
+}
+
+/// Make sure the text cursor is below everything on the page that typed text would
+/// otherwise run across: the handwritten question, a drawing, an earlier answer.
+///
+/// The cursor has just been asked for below the content with a tap. That does not
+/// always get it there: the tablet ignores taps near the bottom of the screen, and
+/// content can reach further down than a tap works. So the cursor's line is looked up,
+/// by typing a marker and seeing what changed on the screen, and Enter is pressed
+/// while there is still content at or below it.
+///
+/// `page` is the screen before the tap.
+async fn keep_text_cursor_clear_of_content(keyboard: &Arc<Mutex<Keyboard>>, mut page: Ink) -> Result<()> {
+    let mut screenshot = Screenshot::new()?;
+
+    for _ in 0..3 {
+        let mut marked = screenshot_with_marker(keyboard, &mut screenshot).await?;
+        let mut bands = changed_bands(&page, &marked);
+        if bands.is_none() {
+            // The page was scrolled to keep the cursor in view: look at it afresh
+            page = screenshot_now(&mut screenshot)?;
+            marked = screenshot_with_marker(keyboard, &mut screenshot).await?;
+            bands = changed_bands(&page, &marked);
+        }
+        let Some(line) = bands.and_then(|bands| bands.last().copied()) else {
+            info!("Text cursor not found on the screen, typing where it is");
+            return Ok(());
+        };
+
+        let Some(content_bottom) = lowest_content_row(&page, line.top, Some(&line)) else {
+            debug!("Text cursor at row {} is clear of the content", line.top);
+            return Ok(());
+        };
+        let presses = enters_needed(&line, content_bottom).clamp(1, MAX_ENTERS);
+        info!(
+            "Content reaches row {}, text cursor is at row {}: pressing Enter {} times",
+            content_bottom, line.top, presses
+        );
+        keyboard
+            .lock()
+            .map_err(|_| anyhow::anyhow!("keyboard lock poisoned"))?
+            .string_to_keypresses(&"\n".repeat(presses as usize))?;
+        sleep(Duration::from_millis(150)).await;
+        page = screenshot_now(&mut screenshot)?;
+    }
+    Ok(())
+}
+
 /// Task that processes a trigger: screenshot → LLM → tool execution
 pub async fn processing_task(
     config: Config,
@@ -274,6 +348,7 @@ pub async fn processing_task(
     progress_tx: watch::Sender<ProgressState>,
     cancellation: Arc<GhostwriterCancellation>,
     touch: Arc<tokio::sync::RwLock<Touch>>,
+    keyboard: Arc<Mutex<Keyboard>>,
 ) -> Result<()> {
     info!("Processing task: starting");
 
@@ -287,6 +362,8 @@ pub async fn processing_task(
 
     // Take screenshot
     let screenshot_path = config.save_screenshot.clone();
+    // The page as the user left it, for working out where typed text can go
+    let mut page = None;
     let base64_image = if let Some(input_png) = &config.input_png {
         BASE64_STANDARD.encode(std::fs::read(input_png)?)
     } else {
@@ -301,6 +378,7 @@ pub async fn processing_task(
             info!("Saving screenshot to {}", save_screenshot);
             screenshot.save_image(save_screenshot)?;
         }
+        page = screenshot.pixels().map(Ink::from_image);
         screenshot.base64()?
     };
 
@@ -310,9 +388,35 @@ pub async fn processing_task(
         return Ok(());
     }
 
-    // Tap middle bottom to position cursor for text input (before showing "Thinking")
-    if let Err(e) = touch.write().await.tap_middle_bottom().await {
-        info!("Failed to tap middle bottom: {}", e);
+    // Tap the page to put the text cursor where the answer should start (before showing
+    // "Thinking"). Typed text takes no notice of handwriting, so the tap goes just below
+    // whatever is on the page; on an empty page, at the bottom, which puts the cursor at
+    // the end of the text.
+    let can_type = !(config.is_test_mode() || config.no_draw || config.no_keyboard);
+    let page = page.filter(|_| can_type);
+    let tap_row = page.as_ref().and_then(row_to_tap).map_or(1023, |row| row as i32);
+
+    // The trigger task holds the shared touch lock while it waits for the next corner tap,
+    // so on a real device tap through a separate handle instead of waiting for that lock.
+    let tap_result = if config.is_test_mode() {
+        touch.write().await.tap_row(tap_row).await
+    } else {
+        match Touch::new(config.no_draw, crate::touch::TriggerCorner::UpperRight) {
+            Ok(mut own_touch) => own_touch.tap_row(tap_row).await,
+            Err(e) => Err(e),
+        }
+    };
+    if let Err(e) = tap_result {
+        info!("Failed to tap the page: {}", e);
+    }
+
+    if let Some(page) = page {
+        info!("Asked for the text cursor at row {}", tap_row);
+        // Let the tablet place the cursor, and scroll if it has to
+        sleep(Duration::from_millis(300)).await;
+        if let Err(e) = keep_text_cursor_clear_of_content(&keyboard, page).await {
+            info!("Could not check where the text cursor is: {}", e);
+        }
     }
 
     // Update progress: building context

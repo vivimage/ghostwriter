@@ -737,7 +737,7 @@ async fn main() -> Result<()> {
                             drawer.draw_planned_strokes(strokes, model, false)?;
                         }
                     }
-                    Drawing::Rows { .. } => {
+                    Drawing::Rows { .. } | Drawing::Paths { .. } => {
                         drawer.draw(&drawing, false)?;
                     }
                 }

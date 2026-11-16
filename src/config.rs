@@ -8,6 +8,47 @@ use figment::{
 };
 use serde::{Deserialize, Serialize};
 
+/// A remote MCP server whose tools the model may call (Anthropic engine only).
+///
+/// In `~/.ghostwriter.toml`:
+///
+/// ```toml
+/// [[mcp_servers]]
+/// name = "notes"
+/// url = "https://example.com/mcp"
+/// token_env = "NOTES_MCP_TOKEN"   # optional
+/// tools = ["search", "read"]      # optional
+/// ```
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct McpServer {
+    /// What the server is called in requests; unique among the servers
+    pub name: String,
+    /// The server's public `https://` address
+    pub url: String,
+    /// Access token, if the server needs one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Environment variable that holds the access token, as an alternative to `token`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    /// The only tools the model is offered; all of the server's tools when left out
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+}
+
+// Written by hand so that a token never ends up in a log
+impl std::fmt::Debug for McpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServer")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "<hidden>"))
+            .field("token_env", &self.token_env)
+            .field("tools", &self.tools)
+            .finish()
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -31,6 +72,7 @@ pub struct Config {
     pub model_output_file: Option<String>,
     pub save_screenshot: Option<String>,
     pub save_bitmap: Option<String>,
+    pub trigger_gate: Option<String>,
     pub no_loop: bool,
     pub no_trigger: bool,
     pub apply_segmentation: bool,
@@ -46,6 +88,9 @@ pub struct Config {
     pub test_screenshot_dir: Option<String>,
     pub test_auto_trigger_delay: Option<u32>, // seconds
     pub test_interaction_log: Option<String>,
+    // Remote MCP servers. Kept last: TOML wants plain values before arrays of tables.
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServer>,
 }
 
 impl Default for Config {
@@ -70,6 +115,7 @@ impl Default for Config {
             model_output_file: None,
             save_screenshot: None,
             save_bitmap: None,
+            trigger_gate: None,
             no_loop: false,
             no_trigger: false,
             apply_segmentation: false,
@@ -85,6 +131,7 @@ impl Default for Config {
             test_screenshot_dir: None,
             test_auto_trigger_delay: None,
             test_interaction_log: None,
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -145,7 +192,59 @@ impl Config {
             return Err(anyhow::anyhow!("thinking_tokens must be greater than 0"));
         }
 
+        // Validate the MCP servers
+        for (index, server) in self.mcp_servers.iter().enumerate() {
+            if server.name.trim().is_empty() {
+                return Err(anyhow::anyhow!("mcp_servers: server {} has no name", index + 1));
+            }
+            if !server.url.starts_with("https://") {
+                return Err(anyhow::anyhow!("mcp_servers: the url of '{}' must start with https://", server.name));
+            }
+            if server.token.is_some() && server.token_env.is_some() {
+                return Err(anyhow::anyhow!("mcp_servers: '{}' has both token and token_env, keep one", server.name));
+            }
+            if self.mcp_servers[..index].iter().any(|earlier| earlier.name == server.name) {
+                return Err(anyhow::anyhow!("mcp_servers: the name '{}' is used twice", server.name));
+            }
+        }
+
         Ok(())
+    }
+
+    /// The MCP servers as the `mcp_servers` engine option: a JSON list of
+    /// `{name, url, token?, tools?}` with each token looked up.
+    ///
+    /// A server whose `token_env` variable is not set is left out, with a warning,
+    /// since it would only refuse the connection.
+    pub fn mcp_servers_option(&self) -> String {
+        let servers: Vec<serde_json::Value> = self
+            .mcp_servers
+            .iter()
+            .filter_map(|server| {
+                let token = match (&server.token, &server.token_env) {
+                    (Some(token), _) => Some(token.clone()),
+                    (None, Some(variable)) => match std::env::var(variable) {
+                        Ok(token) if !token.trim().is_empty() => Some(token.trim().to_string()),
+                        _ => {
+                            log::warn!("MCP server '{}' skipped: environment variable {} is not set", server.name, variable);
+                            return None;
+                        }
+                    },
+                    (None, None) => None,
+                };
+
+                let mut entry = serde_json::json!({ "name": server.name, "url": server.url });
+                if let Some(token) = token {
+                    entry["token"] = token.into();
+                }
+                if let Some(tools) = &server.tools {
+                    entry["tools"] = tools.clone().into();
+                }
+                Some(entry)
+            })
+            .collect();
+
+        serde_json::Value::from(servers).to_string()
     }
 
     /// Check if test mode is enabled

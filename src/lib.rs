@@ -9,6 +9,7 @@ pub mod llm_engine;
 pub mod partial;
 mod path_strokes;
 pub mod pen;
+pub mod placement;
 pub mod screenshot;
 pub mod segmenter;
 pub mod simulation;
