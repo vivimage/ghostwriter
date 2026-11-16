@@ -11,8 +11,10 @@
 
 use image::RgbImage;
 
-/// Darker than this, a pixel counts as drawn on
-const DARK_BELOW: u8 = 128;
+/// Darker than this, a pixel counts as drawn on. Well above the middle: a pen line is
+/// thinner than a pixel of the scaled screenshot, and where it runs between two rows
+/// or columns it comes out as a mid grey.
+const DARK_BELOW: u8 = 200;
 
 /// Rows of changed pixels this close together belong to the same line of text
 const BAND_GAP: u32 = 6;
@@ -42,8 +44,9 @@ const TAP_BELOW_CONTENT: f32 = 0.047;
 /// cursor. Lower down the tablet only puts it at the end of the text.
 const LOWEST_TAP: f32 = 0.88;
 
-/// Connected dark pixels fewer than this are a dot of the page template, not content
-const CONTENT_MIN_PIXELS: usize = 5;
+/// Connected dark pixels fewer than this are a dot of the page template, not content.
+/// With `DARK_BELOW` as it is, a dot of dotted paper comes to four pixels at most.
+const CONTENT_MIN_PIXELS: usize = 8;
 
 /// A row or column that is dark over more than this share of its length is a line of
 /// the page template (ruled or squared paper)

@@ -11,7 +11,7 @@ use crate::device::FullSpeed;
 use crate::embedded_assets::{for_colour_display, load_config};
 use crate::keyboard::Keyboard;
 use crate::llm_engine::{LLMEngine, ModelExecutionStatus};
-use crate::placement::{changed_bands, enters_needed, lowest_content_row, row_to_tap, Ink};
+use crate::placement::{changed_bands, enters_needed, lowest_content_row, row_to_tap, Band, Ink};
 use crate::screenshot::Screenshot;
 use crate::segmenter::ImageAnalyzer;
 use crate::simulation::SimulationConfig;
@@ -270,8 +270,15 @@ pub async fn progress_task(
     Ok(())
 }
 
-/// Typed to see which line the text cursor is on, and erased again straight away
-const CURSOR_MARKER: &str = "Tg";
+/// Typed to see which line the text cursor is on, and erased again once it has shown.
+/// A space: all that shows is the cursor moving, and one that could not be erased is
+/// not in the way.
+const CURSOR_MARKER: &str = " ";
+
+/// How often the screen is looked at for the marker, and how long is waited before
+/// each look. The tablet can take a few tenths of a second to draw what was typed.
+const MARKER_LOOKS: u32 = 6;
+const MARKER_LOOK_PAUSE: Duration = Duration::from_millis(120);
 
 /// The most blank lines put in front of an answer in one go
 const MAX_ENTERS: u32 = 40;
@@ -282,17 +289,39 @@ fn screenshot_now(screenshot: &mut Screenshot) -> Result<Ink> {
     Ok(Ink::from_image(screenshot.pixels().context("the screenshot has no pixels")?))
 }
 
-/// The screen with the cursor marker typed. The marker is erased again afterwards.
-async fn screenshot_with_marker(keyboard: &Arc<Mutex<Keyboard>>, screenshot: &mut Screenshot) -> Result<Ink> {
+/// What came of looking for the text cursor
+enum CursorLine {
+    /// The screen before the marker was typed, and where the marker then showed on it
+    Found(Ink, Band),
+    /// Nothing on the screen changed
+    NotShown,
+    /// The whole page changed: it was scrolled to bring the cursor into view
+    PageMoved,
+}
+
+/// Find the line the text cursor is on, by typing a marker and watching the screen for it.
+///
+/// The marker is erased again only once it has been seen. Erasing one that never took,
+/// because the tablet was not ready for typing yet, would take out what is in front of
+/// the cursor instead.
+async fn find_cursor_line(keyboard: &Arc<Mutex<Keyboard>>, screenshot: &mut Screenshot) -> Result<CursorLine> {
     let lock = || keyboard.lock().map_err(|_| anyhow::anyhow!("keyboard lock poisoned"));
 
+    let before = screenshot_now(screenshot)?;
     lock()?.string_to_keypresses(CURSOR_MARKER)?;
-    // Give the tablet a moment to draw it
-    sleep(Duration::from_millis(150)).await;
-    let marked = screenshot_now(screenshot);
-    lock()?.string_to_keypresses(&"\x08".repeat(CURSOR_MARKER.len()))?;
-    sleep(Duration::from_millis(100)).await;
-    marked
+
+    for _ in 0..MARKER_LOOKS {
+        sleep(MARKER_LOOK_PAUSE).await;
+        let Some(bands) = changed_bands(&before, &screenshot_now(screenshot)?) else {
+            return Ok(CursorLine::PageMoved);
+        };
+        if let Some(&line) = bands.last() {
+            lock()?.string_to_keypresses(&"\x08".repeat(CURSOR_MARKER.len()))?;
+            sleep(MARKER_LOOK_PAUSE).await;
+            return Ok(CursorLine::Found(before, line));
+        }
+    }
+    Ok(CursorLine::NotShown)
 }
 
 /// Make sure the text cursor is below everything on the page that typed text would
@@ -300,30 +329,24 @@ async fn screenshot_with_marker(keyboard: &Arc<Mutex<Keyboard>>, screenshot: &mu
 ///
 /// The cursor has just been asked for below the content with a tap. That does not
 /// always get it there: the tablet ignores taps near the bottom of the screen, and
-/// content can reach further down than a tap works. So the cursor's line is looked up,
-/// by typing a marker and seeing what changed on the screen, and Enter is pressed
-/// while there is still content at or below it.
-///
-/// `page` is the screen before the tap.
-async fn keep_text_cursor_clear_of_content(keyboard: &Arc<Mutex<Keyboard>>, mut page: Ink) -> Result<()> {
+/// content can reach further down than a tap works. So the cursor's line is looked up
+/// and Enter is pressed while there is still content at or below it.
+async fn keep_text_cursor_clear_of_content(keyboard: &Arc<Mutex<Keyboard>>) -> Result<()> {
     let mut screenshot = Screenshot::new()?;
 
     for _ in 0..3 {
-        let mut marked = screenshot_with_marker(keyboard, &mut screenshot).await?;
-        let mut bands = changed_bands(&page, &marked);
-        if bands.is_none() {
-            // The page was scrolled to keep the cursor in view: look at it afresh
-            page = screenshot_now(&mut screenshot)?;
-            marked = screenshot_with_marker(keyboard, &mut screenshot).await?;
-            bands = changed_bands(&page, &marked);
+        let mut found = find_cursor_line(keyboard, &mut screenshot).await?;
+        if matches!(found, CursorLine::PageMoved) {
+            // The cursor is in view now, so the page will hold still: look again
+            found = find_cursor_line(keyboard, &mut screenshot).await?;
         }
-        let Some(line) = bands.and_then(|bands| bands.last().copied()) else {
+        let CursorLine::Found(page, line) = found else {
             info!("Text cursor not found on the screen, typing where it is");
             return Ok(());
         };
 
         let Some(content_bottom) = lowest_content_row(&page, line.top, Some(&line)) else {
-            debug!("Text cursor at row {} is clear of the content", line.top);
+            info!("Text cursor at row {} is clear of what is on the page", line.top);
             return Ok(());
         };
         let presses = enters_needed(&line, content_bottom).clamp(1, MAX_ENTERS);
@@ -335,8 +358,7 @@ async fn keep_text_cursor_clear_of_content(keyboard: &Arc<Mutex<Keyboard>>, mut 
             .lock()
             .map_err(|_| anyhow::anyhow!("keyboard lock poisoned"))?
             .string_to_keypresses(&"\n".repeat(presses as usize))?;
-        sleep(Duration::from_millis(150)).await;
-        page = screenshot_now(&mut screenshot)?;
+        sleep(Duration::from_millis(200)).await;
     }
     Ok(())
 }
@@ -410,11 +432,11 @@ pub async fn processing_task(
         info!("Failed to tap the page: {}", e);
     }
 
-    if let Some(page) = page {
+    if page.is_some() {
         info!("Asked for the text cursor at row {}", tap_row);
         // Let the tablet place the cursor, and scroll if it has to
-        sleep(Duration::from_millis(300)).await;
-        if let Err(e) = keep_text_cursor_clear_of_content(&keyboard, page).await {
+        sleep(Duration::from_millis(400)).await;
+        if let Err(e) = keep_text_cursor_clear_of_content(&keyboard).await {
             info!("Could not check where the text cursor is: {}", e);
         }
     }
