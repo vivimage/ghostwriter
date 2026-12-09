@@ -25,6 +25,9 @@ pub const XOCHITL_DIR: &str = "/home/root/.local/share/remarkable/xochitl";
 const XOCHITL_CONF: &str = "/home/root/.config/remarkable/xochitl.conf";
 const XOCHITL_BIN: &str = "/usr/bin/xochitl";
 pub const FONTS_DIR: &str = "/home/root/.cache/ghostwriter/fonts";
+/// xochitl's own fonts are Latin only: other scripts (Cyrillic among them) come from the
+/// system's Noto Sans.
+const FALLBACK_FONT: &str = "/usr/share/fonts/ttf/noto/NotoSans-VariableFont_wdth,wght.ttf";
 
 /// How many of the open document's pages are tried against the screen, most recently
 /// changed first (plus the page xochitl last noted as open).
@@ -284,8 +287,11 @@ fn draw_text(pixmap: &mut Pixmap, origin: (f32, f32), l: &Layout, fonts: &mut Fo
     let mut paint = Paint::default();
     paint.set_color_rgba8(0, 0, 0, 255);
     paint.anti_alias = true;
+    let fallback = std::fs::read(FALLBACK_FONT).ok();
+    let fallback = fallback.as_deref().and_then(|d| FontRef::new(d).ok());
     for line in l.lines.iter().chain(&l.markers) {
         let baseline = origin.1 + to_px(line.baseline);
+        let size = Size::new(line.format.px as f32);
         for g in &line.glyphs {
             let Some(data) = fonts.data(line.format.font(g.flags)) else {
                 continue;
@@ -293,20 +299,23 @@ fn draw_text(pixmap: &mut Pixmap, origin: (f32, f32), l: &Layout, fonts: &mut Fo
             let Ok(font) = FontRef::new(&data) else {
                 continue;
             };
-            let Some(outline) = font.outline_glyphs().get(GlyphId::new(g.id as u32)) else {
-                continue;
-            };
-            let mut pen = GlyphPen {
-                path: PathBuilder::new(),
-                x: origin.0 + to_px(g.x),
-                y: baseline,
-            };
-            let settings = DrawSettings::unhinted(Size::new(line.format.px as f32), LocationRef::default());
-            if outline.draw(settings, &mut pen).is_err() {
+            let x = origin.0 + to_px(g.x);
+            if g.id != 0 {
+                fill_glyph(pixmap, &paint, &font, GlyphId::new(g.id as u32), size, x, baseline);
                 continue;
             }
-            if let Some(path) = pen.path.finish() {
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            // A character the font lacks: from the fallback, one after the other
+            let Some(fallback) = &fallback else {
+                continue;
+            };
+            let metrics = fallback.glyph_metrics(size, LocationRef::default());
+            let mut x = x;
+            for c in g.text.chars() {
+                let Some(id) = fallback.charmap().map(c) else {
+                    continue;
+                };
+                fill_glyph(pixmap, &paint, fallback, id, size, x, baseline);
+                x += metrics.advance_width(id).unwrap_or(0.0);
             }
         }
     }
@@ -322,6 +331,23 @@ fn draw_text(pixmap: &mut Pixmap, origin: (f32, f32), l: &Layout, fonts: &mut Fo
             };
             pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
+    }
+}
+
+fn fill_glyph(pixmap: &mut Pixmap, paint: &Paint, font: &FontRef, id: GlyphId, size: Size, x: f32, y: f32) {
+    let Some(outline) = font.outline_glyphs().get(id) else {
+        return;
+    };
+    let mut pen = GlyphPen {
+        path: PathBuilder::new(),
+        x,
+        y,
+    };
+    if outline.draw(DrawSettings::unhinted(size, LocationRef::default()), &mut pen).is_err() {
+        return;
+    }
+    if let Some(path) = pen.path.finish() {
+        pixmap.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
     }
 }
 
