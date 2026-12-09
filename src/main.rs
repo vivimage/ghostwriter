@@ -15,7 +15,7 @@ use ghostwriter::{
     coordinator::{self, CoordinatorChannels, ProgressState},
     device::{DeviceModel, FullSpeed, VIRTUAL_HEIGHT, VIRTUAL_WIDTH},
     embedded_assets::{for_colour_display, load_config},
-    keyboard::Keyboard,
+    keyboard::{text_for_tablet_lists, text_for_tablet_lists_so_far, Keyboard},
     llm_engine::{anthropic::Anthropic, google::Google, openai::OpenAI, LLMEngine},
     partial::{drawable_so_far, string_property_so_far},
     pen::{Drawing, DrawingPen, Pen},
@@ -119,6 +119,12 @@ pub struct Args {
     #[serde(skip_serializing_if = "is_false")]
     stream: bool,
 
+    /// Send the model only the screen, not the whole page it is part of
+    /// (on a page that reaches past the screen, rendered from the notebook's file)
+    #[arg(long)]
+    #[serde(skip_serializing_if = "is_false")]
+    no_whole_page: bool,
+
     /// Input PNG file for testing
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,6 +149,11 @@ pub struct Args {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     save_bitmap: Option<String>,
+
+    /// Command run on every trigger; the trigger is ignored unless it exits with status 0
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trigger_gate: Option<String>,
 
     /// Disable looping
     #[arg(long)]
@@ -273,7 +284,7 @@ fn draw_text(text: &str, keyboard: &mut Keyboard) -> Result<()> {
     info!("Drawing text to the screen.");
     keyboard.progress_end()?;
     keyboard.key_cmd_body()?;
-    keyboard.string_to_keypresses(text)?;
+    keyboard.string_to_keypresses(&text_for_tablet_lists(text))?;
     Ok(())
 }
 
@@ -288,7 +299,7 @@ impl LiveTyping {
     /// More of the draw_text tool's arguments have arrived: type what is new of its text.
     fn arguments_so_far(&mut self, arguments: &str) {
         if let Some(text) = string_property_so_far(arguments, "text") {
-            if let Err(e) = self.type_up_to(&text) {
+            if let Err(e) = self.type_up_to(&text_for_tablet_lists_so_far(&text)) {
                 log::error!("Failed to type text: {}", e);
             }
         }
@@ -312,7 +323,7 @@ impl LiveTyping {
 
     /// All of the text has arrived: type the last of it, and be ready for the next.
     fn finish(&mut self, text: &str) -> Result<()> {
-        let typed = self.type_up_to(text);
+        let typed = self.type_up_to(&text_for_tablet_lists(text));
         self.typed = 0;
         typed
     }
@@ -416,7 +427,7 @@ fn draw_svg(svg_data: &str, keyboard: &Mutex<Keyboard>, pen: &Mutex<Pen>, how: &
             }
             Ok(())
         }
-        Drawing::Rows { .. } => lock!(pen).draw(&drawing, false).map(|_| ()),
+        Drawing::Rows { .. } | Drawing::Paths { .. } => lock!(pen).draw(&drawing, false).map(|_| ()),
     });
 
     if let Err(e) = restore_pen(how.pen.setup(Ink::Black), restore) {
@@ -705,10 +716,9 @@ async fn run_ghostwriter_loop(
         Arc::new(TokioRwLock::new(Touch::new(config.no_draw, trigger_corner)?))
     };
 
-    touch.write().await.tap_middle_bottom().await?;
-    lock!(keyboard).progress("Ghostwriter starting...")?;
-    sleep(Duration::from_millis(1000)).await;
-    lock!(keyboard).progress_end()?;
+    // Nothing is typed or tapped at startup: the service starts at boot and on every
+    // restart, whatever is on the screen, and a note typed then would go into the open
+    // document, or into whichever app has the keyboard.
 
     // Initialize engine
     let mut engine_options = OptionMap::new();
@@ -733,6 +743,13 @@ async fn run_ghostwriter_loop(
     if config.thinking {
         engine_options.insert("thinking".to_string(), "true".to_string());
         engine_options.insert("thinking_tokens".to_string(), config.thinking_tokens.to_string());
+    }
+    if !config.mcp_servers.is_empty() {
+        if engine_name == "anthropic" {
+            engine_options.insert("mcp_servers".to_string(), config.mcp_servers_option());
+        } else {
+            log::warn!("mcp_servers are only used with the anthropic engine, ignoring them");
+        }
     }
 
     let mut engine = create_engine(&engine_name, &engine_options)?;
@@ -776,6 +793,24 @@ async fn run_ghostwriter_loop(
 
         tokio::select! {
             Some(_trigger_event) = trigger_rx.recv() => {
+                // The gate judges a tap on the screen. Without a trigger there is no tap,
+                // and a gate that says no would be asked again at once, forever.
+                if let Some(gate) = config.trigger_gate.as_deref().filter(|_| !config.no_trigger) {
+                    let allowed = match std::process::Command::new("sh").arg("-c").arg(gate).output() {
+                        Ok(out) => {
+                            info!("Trigger gate: {}", String::from_utf8_lossy(&out.stdout).trim());
+                            out.status.success()
+                        }
+                        Err(e) => {
+                            log::warn!("Trigger gate could not run ({}), ignoring trigger", e);
+                            false
+                        }
+                    };
+                    if !allowed {
+                        info!("Main: trigger ignored by gate");
+                        continue;
+                    }
+                }
                 info!("Main: trigger received, starting processing");
 
                 // Create a new execution cycle for this processing run
@@ -791,6 +826,7 @@ async fn run_ghostwriter_loop(
                     let progress_tx_clone = progress_tx.clone();
                     let cancellation_clone = Arc::clone(&cancellation);
                     let touch_clone = Arc::clone(&touch);
+                    let keyboard_clone = Arc::clone(&keyboard);
                     tokio::spawn(async move {
                         coordinator::processing_task(
                             config_clone,
@@ -798,6 +834,7 @@ async fn run_ghostwriter_loop(
                             progress_tx_clone,
                             cancellation_clone,
                             touch_clone,
+                            keyboard_clone,
                         ).await
                     })
                 };
@@ -1037,6 +1074,84 @@ mod tests {
         no_draw = true
         no_svg = true
     "#;
+
+    #[test]
+    fn mcp_servers_are_read_from_the_config_file() {
+        let file = TempConfig::new(
+            "mcp-servers",
+            r#"
+                model = "claude-test"
+
+                [[mcp_servers]]
+                name = "open"
+                url = "https://open.example/mcp"
+
+                [[mcp_servers]]
+                name = "locked"
+                url = "https://locked.example/mcp"
+                token = "secret"
+                tools = ["search"]
+
+                [[mcp_servers]]
+                name = "no-token-set"
+                url = "https://other.example/mcp"
+                token_env = "GHOSTWRITER_TEST_UNSET_MCP_TOKEN"
+            "#,
+        );
+        let config = Config::load_from(&Args::parse_from(["ghostwriter"]), &file.0).unwrap();
+
+        assert_eq!(config.mcp_servers.len(), 3);
+        assert!(!format!("{:?}", config).contains("secret"));
+
+        // The server whose token variable is not set is left out
+        let option: serde_json::Value = serde_json::from_str(&config.mcp_servers_option()).unwrap();
+        assert_eq!(
+            option,
+            serde_json::json!([
+                {"name": "open", "url": "https://open.example/mcp"},
+                {"name": "locked", "url": "https://locked.example/mcp", "token": "secret", "tools": ["search"]}
+            ])
+        );
+
+        // And the config still writes back out as TOML
+        assert!(toml::to_string_pretty(&config).unwrap().contains("[[mcp_servers]]"));
+    }
+
+    #[test]
+    fn mcp_servers_that_cannot_work_are_rejected() {
+        for (name, servers) in [
+            (
+                "mcp-http",
+                r#"[[mcp_servers]]
+                name = "plain"
+                url = "http://plain.example/mcp""#,
+            ),
+            (
+                "mcp-twice",
+                r#"[[mcp_servers]]
+                name = "same"
+                url = "https://one.example/mcp"
+                [[mcp_servers]]
+                name = "same"
+                url = "https://two.example/mcp""#,
+            ),
+            (
+                "mcp-two-tokens",
+                r#"[[mcp_servers]]
+                name = "both"
+                url = "https://both.example/mcp"
+                token = "a"
+                token_env = "B""#,
+            ),
+        ] {
+            let file = TempConfig::new(name, servers);
+            assert!(
+                Config::load_from(&Args::parse_from(["ghostwriter"]), &file.0).is_err(),
+                "{} should be rejected",
+                name
+            );
+        }
+    }
 
     #[test]
     fn config_file_wins_over_unset_cli_args() {

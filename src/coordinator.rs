@@ -11,6 +11,7 @@ use crate::device::FullSpeed;
 use crate::embedded_assets::{for_colour_display, load_config};
 use crate::keyboard::Keyboard;
 use crate::llm_engine::{LLMEngine, ModelExecutionStatus};
+use crate::placement::{text_start, Ink};
 use crate::screenshot::Screenshot;
 use crate::segmenter::ImageAnalyzer;
 use crate::simulation::SimulationConfig;
@@ -256,7 +257,9 @@ pub async fn progress_task(
             // Add dots for thinking state
             _ = sleep(Duration::from_millis(500)) => {
                 if matches!(current_state, ProgressState::LlmState(ModelExecutionStatus::LlmProcessing)) {
-                    if let Ok(mut kb) = keyboard.lock() {
+                    // Not while the answer is being typed: waiting for the keyboard here
+                    // would put the dot after the answer, where nothing erases it.
+                    if let Ok(mut kb) = keyboard.try_lock() {
                         let _ = kb.progress(".");
                     }
                 }
@@ -267,6 +270,26 @@ pub async fn progress_task(
     Ok(())
 }
 
+/// Where the whole page is saved next to the screenshot: `shot.png` -> `shot-page.png`.
+fn whole_page_path(screenshot: &str) -> String {
+    match screenshot.strip_suffix(".png") {
+        Some(stem) => format!("{stem}-page.png"),
+        None => format!("{screenshot}-page.png"),
+    }
+}
+
+/// What the model is told about the whole page, sent between it and the screen.
+fn whole_page_note(found: &crate::whole_page::WholePage) -> String {
+    format!(
+        "The image above is the whole page the user is writing on, rendered from the notebook's file. \
+         The page is longer than the screen: the screen shows only rows {} to {} of this image, so the \
+         page can hold more above or below. The next image is the screen as it is now. Read and answer \
+         the page as a whole, but whatever you draw or type goes on the screen, and coordinates refer to \
+         the screen image. Where the two images differ, the screen is newer.",
+        found.screen_top, found.screen_bottom
+    )
+}
+
 /// Task that processes a trigger: screenshot → LLM → tool execution
 pub async fn processing_task(
     config: Config,
@@ -274,6 +297,7 @@ pub async fn processing_task(
     progress_tx: watch::Sender<ProgressState>,
     cancellation: Arc<GhostwriterCancellation>,
     touch: Arc<tokio::sync::RwLock<Touch>>,
+    keyboard: Arc<Mutex<Keyboard>>,
 ) -> Result<()> {
     info!("Processing task: starting");
 
@@ -287,6 +311,9 @@ pub async fn processing_task(
 
     // Take screenshot
     let screenshot_path = config.save_screenshot.clone();
+    // The page as the user left it, for working out where typed text can go
+    let mut page = None;
+    let mut whole_page_task = None;
     let base64_image = if let Some(input_png) = &config.input_png {
         BASE64_STANDARD.encode(std::fs::read(input_png)?)
     } else {
@@ -301,6 +328,13 @@ pub async fn processing_task(
             info!("Saving screenshot to {}", save_screenshot);
             screenshot.save_image(save_screenshot)?;
         }
+        page = screenshot.pixels().map(Ink::from_image);
+        // The whole page the screen is part of, worked out while the cursor is placed below
+        if !config.no_whole_page && !config.is_test_mode() {
+            if let Some(screen) = screenshot.pixels().cloned() {
+                whole_page_task = Some(tokio::task::spawn_blocking(move || crate::whole_page::locate(&screen)));
+            }
+        }
         screenshot.base64()?
     };
 
@@ -310,9 +344,44 @@ pub async fn processing_task(
         return Ok(());
     }
 
-    // Tap middle bottom to position cursor for text input (before showing "Thinking")
-    if let Err(e) = touch.write().await.tap_middle_bottom().await {
-        info!("Failed to tap middle bottom: {}", e);
+    // Tap the page to put the text cursor where the answer should start (before showing
+    // "Thinking"). Typed text takes no notice of handwriting, so the tap goes just below
+    // whatever is on the page; on an empty page, at the bottom, which puts the cursor at
+    // the end of the text.
+    let can_type = !(config.is_test_mode() || config.no_draw || config.no_keyboard);
+    let start = page.filter(|_| can_type).as_ref().and_then(text_start);
+    let tap_row = start.map_or(1023, |start| start.tap_row as i32);
+
+    // The trigger task holds the shared touch lock while it waits for the next corner tap,
+    // so on a real device tap through a separate handle instead of waiting for that lock.
+    let tap_result = if config.is_test_mode() {
+        touch.write().await.tap_row(tap_row).await
+    } else {
+        match Touch::new(config.no_draw, crate::touch::TriggerCorner::UpperRight) {
+            Ok(mut own_touch) => own_touch.tap_row(tap_row).await,
+            Err(e) => Err(e),
+        }
+    };
+    if let Err(e) = tap_result {
+        info!("Failed to tap the page: {}", e);
+    }
+
+    if let Some(start) = start {
+        info!(
+            "Asked for the text cursor at row {}, with Enter pressed {} times after",
+            start.tap_row, start.enters
+        );
+        if start.enters > 0 {
+            // The tablet needs a moment to place the cursor before it takes keys
+            sleep(Duration::from_millis(600)).await;
+            let typed = keyboard
+                .lock()
+                .map_err(|_| anyhow::anyhow!("keyboard lock poisoned"))
+                .and_then(|mut keyboard| keyboard.string_to_keypresses(&"\n".repeat(start.enters as usize)));
+            if let Err(e) = typed {
+                info!("Failed to move the text cursor down: {}", e);
+            }
+        }
     }
 
     // Update progress: building context
@@ -361,9 +430,36 @@ pub async fn processing_task(
         prompt.push_str(&seg_desc);
     }
 
+    // The whole page, when it holds more than the screen shows
+    let whole_page = match whole_page_task {
+        Some(task) => match task.await {
+            Ok(Ok(Some(found))) if found.reaches_past_screen() => Some(found),
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => {
+                info!("Whole page: not found ({e}); sending the screen only");
+                None
+            }
+            Err(e) => {
+                info!("Whole page: task failed ({e}); sending the screen only");
+                None
+            }
+        },
+        None => None,
+    };
+
     // Prepare engine
     let mut engine_guard = engine.lock().await;
     engine_guard.clear_content();
+    if let Some(found) = &whole_page {
+        let png = found.png()?;
+        if let Some(save_screenshot) = &config.save_screenshot {
+            let path = whole_page_path(save_screenshot);
+            info!("Saving the whole page to {}", path);
+            std::fs::write(&path, &png)?;
+        }
+        engine_guard.add_image_content(&BASE64_STANDARD.encode(&png));
+        engine_guard.add_text_content(&whole_page_note(found));
+    }
     engine_guard.add_image_content(&base64_image);
     engine_guard.add_text_content(&prompt);
 

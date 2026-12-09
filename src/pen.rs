@@ -141,6 +141,10 @@ pub enum Drawing {
     /// Row by row, with pen pressure standing in for anti-aliasing. Each row of the
     /// page is `scale` rows of alpha values.
     Rows { alpha: Vec<Vec<u8>>, scale: u32 },
+    /// Each shape of the SVG traced as one continuous stroke, for the Paper Pure: it
+    /// cannot keep up with the thousands of tiny strokes that drawing row by row makes,
+    /// shows its loading screen and drops the rest of the drawing.
+    Paths { svg: String },
 }
 
 impl Drawing {
@@ -154,6 +158,7 @@ impl Drawing {
                 info!("Planned {} strokes in {} inks in {:?}", strokes, layers.len(), started.elapsed());
                 Ok(Self::Strokes { layers, pen })
             }
+            DeviceModel::RemarkablePaperPure => Ok(Self::Paths { svg: svg_data.to_string() }),
             _ => {
                 let scale = 2;
                 let alpha = svg_to_alpha_bitmap(svg_data, VIRTUAL_WIDTH * scale, VIRTUAL_HEIGHT * scale)?;
@@ -162,6 +167,16 @@ impl Drawing {
         }
     }
 }
+
+/// How far the pen moves between two reports while tracing a stroke, in virtual page units,
+/// and how long it waits after each. Together they set the pen speed (about 1000 units, or
+/// a page height, per second) and keep the report rate near that of the real digitizer.
+/// Sent without pauses, a whole drawing arrives within a fraction of a second and the
+/// tablet draws none of it.
+const STROKE_STEP: f32 = 2.0;
+const STROKE_STEP_PAUSE: Duration = Duration::from_millis(2);
+/// How long the pen rests after touching down and before and after lifting.
+const PEN_PAUSE: Duration = Duration::from_millis(8);
 
 pub struct Pen {
     device: Option<Device>,
@@ -330,14 +345,13 @@ impl Pen {
             let iy = (prev.1 + (py - prev.1) * t).round() as i32;
             self.goto_xy_virtual((ix, iy))?;
             *step_count += 1;
-            if *step_count % 100 == 99 {
-                sleep(Duration::from_millis(1));
-            }
+            sleep(STROKE_STEP_PAUSE);
         }
         Ok(())
     }
 
     fn draw_polylines(&mut self, polylines: &[svg2polylines::Polyline]) -> Result<()> {
+        let started = std::time::Instant::now();
         // Strategy:
         // - Simple polygons (avg segment length > 10 virtual units): split at sharp corners (≥ 25°)
         //   for crisp geometric edges. At each corner, overshoot 3 units in the incoming direction
@@ -345,7 +359,7 @@ impl Pen {
         // - Complex paths (short avg segment): text glyphs, circles, curves — draw continuously.
         //   avg_segment_len distinguishes these: rect/triangle sides are 100-800 units long;
         //   text glyph segments from svg2polylines at 0.5 tolerance are typically 1-5 units.
-        const MAX_STEP: f32 = 1.0; // virtual units per event
+        const MAX_STEP: f32 = STROKE_STEP; // virtual units per event
 
         for polyline in polylines {
             if polyline.len() < 2 {
@@ -385,9 +399,9 @@ impl Pen {
                 if !pen_is_down {
                     let start = self.virtual_to_input((cur.0 as i32, cur.1 as i32));
                     self.pen_up()?;
-                    sleep(Duration::from_millis(2));
+                    sleep(PEN_PAUSE);
                     self.pen_down_at(start)?;
-                    sleep(Duration::from_millis(2));
+                    sleep(PEN_PAUSE);
                     pen_is_down = true;
                     prev = cur;
                     continue;
@@ -422,12 +436,13 @@ impl Pen {
                         cur
                     };
                     self.draw_segment(prev, overshoot, &mut step_count, MAX_STEP)?;
+                    sleep(PEN_PAUSE);
                     self.pen_up()?;
-                    sleep(Duration::from_millis(2));
+                    sleep(PEN_PAUSE);
                     // Re-press at the exact corner (not the overshoot) for a clean start
                     let start = self.virtual_to_input((cur.0 as i32, cur.1 as i32));
                     self.pen_down_at(start)?;
-                    sleep(Duration::from_millis(2));
+                    sleep(PEN_PAUSE);
                 } else {
                     self.draw_segment(prev, cur, &mut step_count, MAX_STEP)?;
                 }
@@ -435,9 +450,11 @@ impl Pen {
                 prev = cur;
             }
 
+            sleep(PEN_PAUSE);
             self.pen_up()?;
-            sleep(Duration::from_millis(2));
+            sleep(PEN_PAUSE);
         }
+        info!("draw_polylines: {} strokes drawn in {:.1} s", polylines.len(), started.elapsed().as_secs_f32());
         Ok(())
     }
 
@@ -617,9 +634,24 @@ impl Pen {
         let write_opt = usvg::WriteOptions::default(); // preserve_text=false → converts text to paths
         let flattened_svg = tree.to_string(&write_opt);
 
-        let polylines = svg2polylines::parse(&flattened_svg, 0.5, true).map_err(|e| anyhow::anyhow!("svg2polylines error: {}", e))?;
+        let polylines = Self::svg_polylines(&flattened_svg, tree.size().width(), tree.size().height())?;
         info!("draw_svg_paths: {} polylines", polylines.len());
         self.draw_polylines(&polylines)
+    }
+
+    /// The strokes of a flattened SVG, in virtual page coordinates. An SVG whose own size
+    /// is not the virtual page is stretched to fill it, as the bitmap renderer does.
+    fn svg_polylines(flattened_svg: &str, svg_width: f32, svg_height: f32) -> Result<Vec<svg2polylines::Polyline>> {
+        let mut polylines = svg2polylines::parse(flattened_svg, 0.5, true).map_err(|e| anyhow::anyhow!("svg2polylines error: {}", e))?;
+        let scale_x = VIRTUAL_WIDTH as f64 / svg_width as f64;
+        let scale_y = VIRTUAL_HEIGHT as f64 / svg_height as f64;
+        if (scale_x - 1.0).abs() > 0.001 || (scale_y - 1.0).abs() > 0.001 {
+            for point in polylines.iter_mut().flat_map(|polyline| polyline.iter_mut()) {
+                point.x *= scale_x;
+                point.y *= scale_y;
+            }
+        }
+        Ok(polylines)
     }
 
     /// Draw paths given as lists of (x, y) virtual coordinates.
@@ -714,6 +746,7 @@ impl Pen {
                 self.draw_planned_strokes(&strokes, pen, check_pen)
             }
             Drawing::Rows { alpha, scale } => self.draw_bitmap_alpha_pressure(alpha, *scale).map(|()| true),
+            Drawing::Paths { svg } => self.draw_svg_paths(svg).map(|()| true),
         }
     }
 
@@ -1013,6 +1046,36 @@ mod tests {
             device_model,
             tail: 0.0,
         }
+    }
+
+    #[test]
+    fn a_drawing_becomes_a_few_strokes_inside_the_page() {
+        // A cat the model drew: head, ears, eyes, nose, mouth, whiskers, body, paws, tail.
+        // The font for its caption may be missing where the tests run; the shapes are not.
+        let svg = include_str!("test_cat.svg");
+        let tree = parse_svg(svg).unwrap();
+        let flattened = tree.to_string(&usvg::WriteOptions::default());
+        let polylines = Pen::svg_polylines(&flattened, tree.size().width(), tree.size().height()).unwrap();
+
+        assert!(polylines.len() >= 17, "only {} strokes", polylines.len());
+        assert!(polylines.len() < 200, "{} strokes is as heavy as drawing row by row", polylines.len());
+        for point in polylines.iter().flatten() {
+            assert!((0.0..=VIRTUAL_WIDTH as f64).contains(&point.x), "x={} is off the page", point.x);
+            assert!((0.0..=VIRTUAL_HEIGHT as f64).contains(&point.y), "y={} is off the page", point.y);
+        }
+        // The head is the circle around (380, 380) with radius 80
+        assert!(polylines.iter().flatten().any(|p| (p.x - 300.0).abs() < 2.0 && (p.y - 380.0).abs() < 4.0));
+
+        // A half-size SVG is stretched to the same place
+        let half = svg.replace(
+            r#"width="768" height="1024" viewBox="0 0 768 1024""#,
+            r#"width="384" height="512" viewBox="0 0 768 1024""#,
+        );
+        assert_ne!(half, svg);
+        let tree = parse_svg(&half).unwrap();
+        let flattened = tree.to_string(&usvg::WriteOptions::default());
+        let stretched = Pen::svg_polylines(&flattened, tree.size().width(), tree.size().height()).unwrap();
+        assert!(stretched.iter().flatten().any(|p| (p.x - 300.0).abs() < 2.0 && (p.y - 380.0).abs() < 4.0));
     }
 
     #[test]

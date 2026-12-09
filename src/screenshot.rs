@@ -510,6 +510,14 @@ impl Screenshot {
         }
     }
 
+    /// The last screenshot, scaled to the virtual page. None before one was taken, and in simulation.
+    pub fn pixels(&self) -> Option<&RgbImage> {
+        match &self.mode {
+            ScreenshotMode::Real { pixels, .. } => pixels.as_ref(),
+            ScreenshotMode::Simulated { .. } => None,
+        }
+    }
+
     /// Return the (r, g, b) pixel value at virtual coordinate (vx, vy) in the 768×1024 space.
     /// Returns None if no screenshot has been taken or the coordinate is off the page.
     pub fn get_pixel(&self, vx: u32, vy: u32) -> Option<(u8, u8, u8)> {
