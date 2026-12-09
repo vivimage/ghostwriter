@@ -35,7 +35,8 @@ fn main() -> Result<()> {
             }
         }
         [rm, out] => {
-            ghostwriter::xochitl_fonts::ensure("/usr/bin/xochitl".as_ref(), whole_page::FONTS_DIR.as_ref())?;
+            // Without xochitl (off the tablet) typed text is left out
+            let _ = ghostwriter::xochitl_fonts::ensure("/usr/bin/xochitl".as_ref(), whole_page::FONTS_DIR.as_ref());
             let mut fonts = amatl::text::Fonts::new(whole_page::FONTS_DIR);
             let t = Instant::now();
             // Images placed on the page are in the folder named like the page file

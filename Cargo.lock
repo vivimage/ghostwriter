@@ -86,7 +86,6 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 [[package]]
 name = "amatl"
 version = "0.1.0"
-source = "git+https://github.com/er-azh/amatl?rev=faa2cb5#faa2cb5a0676084de37a4f081dcf21d5b8fb5398"
 dependencies = [
  "lopdf",
  "miniz_oxide",

@@ -41,6 +41,9 @@ const CELL: f64 = 24.0;
 const SLACK: i32 = 2;
 /// Share of inked cells the page and the screen must have in common to count as a match.
 const MIN_SCORE: f32 = 0.35;
+/// No more pages are tried once this much time has gone by: the open page is nearly always
+/// among the first (the one xochitl noted, then the most recently changed).
+const BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
 /// A match this good ends the search.
 const SURE_SCORE: f32 = 0.6;
 /// A page taller than this (at the virtual page's width) is scaled down to fit it.
@@ -95,6 +98,10 @@ pub fn locate(screen: &RgbImage) -> Result<Option<WholePage>> {
     // (score, page row of the screen's top in device px, screen height in device px, page, render)
     let mut best: Option<(f32, f64, f64, String, RgbImage)> = None;
     for page in &pages {
+        if started.elapsed() > BUDGET {
+            debug!("Whole page: out of time, {page} and the rest not tried");
+            break;
+        }
         let path = Path::new(XOCHITL_DIR).join(&document).join(format!("{page}.rm"));
         let image_dir = Path::new(XOCHITL_DIR).join(&document).join(page);
         let rendered = match std::fs::read(&path)
@@ -229,7 +236,9 @@ fn last_opened_page(document: &str) -> Option<String> {
 /// to hold its content as xochitl does. `image_dir` is the page's folder of images placed on
 /// it (`<document>/<page>/`), if any.
 pub fn render(rm: &[u8], fonts: &mut Fonts, image_dir: Option<&Path>) -> Result<RgbImage> {
+    let started = Instant::now();
     let sc = Scene::parse(rm).map_err(|e| anyhow!("{e}"))?;
+    debug!("Whole page: parsed in {:?}", started.elapsed());
     let paper = Paper::of(&sc).unwrap_or(Paper::RM2);
     let text_layout = sc.text.as_ref().map(|t| layout(t, fonts));
     let offsets = anchor_offsets(&sc, text_layout.as_ref().unwrap_or(&Layout::default()));
@@ -243,29 +252,35 @@ pub fn render(rm: &[u8], fonts: &mut Fonts, image_dir: Option<&Path>) -> Result<
         r.align_to(rect);
         r.draw_scene(&sc);
     }
+    debug!("Whole page: {pw}x{ph} px of strokes after {:?}", started.elapsed());
 
-    // The strokes, premultiplied ARGB, over white
+    // Images under the ink, then the strokes (premultiplied ARGB) over them
     let mut pixmap = Pixmap::new(pw, ph).ok_or_else(|| anyhow!("page of {pw}x{ph} px"))?;
     pixmap.fill(tiny_skia::Color::WHITE);
     if let Some(dir) = image_dir {
         draw_images(&mut pixmap, &sc, &r.offsets, pw as f32 / 2.0, dir);
     }
-    let mut ink = Pixmap::new(pw, ph).ok_or_else(|| anyhow!("page of {pw}x{ph} px"))?;
-    for (dst, &p) in ink.data_mut().chunks_exact_mut(4).zip(&r.canvas.px) {
-        dst.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]);
+    for (dst, &p) in pixmap.data_mut().chunks_exact_mut(4).zip(&r.canvas.px) {
+        let a = p >> 24;
+        if a == 0 {
+            continue;
+        }
+        // Source over: premultiplied source plus the destination times what it lets through
+        let keep = 255 - a;
+        for (d, s) in dst.iter_mut().zip([(p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff, a]) {
+            *d = (s + (*d as u32 * keep + 127) / 255) as u8;
+        }
     }
-    pixmap.draw_pixmap(0, 0, ink.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    drop(r);
 
     if let (Some(t), Some(l)) = (&sc.text, &text_layout) {
         draw_text(&mut pixmap, (pw as f32 / 2.0 + t.x as f32, t.y as f32), l, fonts);
     }
 
-    let mut out = RgbImage::new(pw, ph);
-    for (dst, src) in out.pixels_mut().zip(pixmap.pixels()) {
-        let c = src.demultiply();
-        *dst = image::Rgb([c.red(), c.green(), c.blue()]);
-    }
-    Ok(out)
+    debug!("Whole page: composed after {:?}", started.elapsed());
+    // Opaque throughout (white underneath), so premultiplied is plain RGB
+    let rgb: Vec<u8> = pixmap.data().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    RgbImage::from_raw(pw, ph, rgb).ok_or_else(|| anyhow!("page of {pw}x{ph} px"))
 }
 
 /// Images placed on the page (pasted, or captured with the capture tool), under the ink.
@@ -488,17 +503,20 @@ impl Grid {
         let mut shifts: Vec<i32> = (-SLACK..=SLACK).flat_map(|d| [d, centred + d]).collect();
         shifts.sort_unstable();
         shifts.dedup();
-        let rows = self.h.min(page.h);
+        // xochitl scrolls past a page's last content into blank paper: the page continues
+        // blank for up to a screen below the render
+        let page_rows: Vec<u128> = page.rows.iter().copied().chain(std::iter::repeat_n(0, self.h as usize)).collect();
+        let page_h = page_rows.len() as u32;
+        let rows = self.h;
         let mask = if self.w == 128 { u128::MAX } else { (1u128 << self.w) - 1 };
         let mut best = (0.0, 0, 0);
         for &dx in &shifts {
             // The page row moved to screen columns: page column c lands on screen column c - dx
-            let shifted: Vec<u128> = page
-                .rows
+            let shifted: Vec<u128> = page_rows
                 .iter()
                 .map(|&r| if dx >= 0 { r >> dx as u32 } else { r.checked_shl((-dx) as u32).unwrap_or(0) } & mask)
                 .collect();
-            for top in 0..=page.h - rows {
+            for top in 0..=page_h - rows {
                 let (mut both, mut either) = (0u32, 0u32);
                 for y in 0..rows as usize {
                     let (a, b) = (self.rows[y], shifted[top as usize + y]);
@@ -548,6 +566,13 @@ mod tests {
         let mut p = [tiny_skia::Point::from_xy(10.0, 20.0)];
         t.map_points(&mut p);
         assert_eq!((p[0].x, p[0].y), (25.0, 47.0));
+    }
+
+    #[test]
+    fn finds_the_screen_scrolled_past_the_last_content() {
+        let page = grid(&["#...", ".##.", "#..#"]);
+        let screen = grid(&["#..#", "....", "...."]);
+        assert_eq!(screen.find_in(&page), (1.0, 0, 2));
     }
 
     #[test]

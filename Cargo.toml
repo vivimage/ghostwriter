@@ -26,7 +26,7 @@ figment = { version = "0.10", features = ["toml", "env"] }
 toml = "0.8"
 warp = "0.3"
 # Rendering a page from its .rm file (whole-page capture)
-amatl = { git = "https://github.com/er-azh/amatl", rev = "faa2cb5" }
+amatl = { path = "vendor/amatl" } # amatl faa2cb5 with a faster parse: see vendor/amatl/PATCHES.md
 skrifa = "0.49"
 
 [lib]
