@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use amatl::format::{Rect, Scene};
-use amatl::render::{anchor_offsets, content_rect, Paper, Renderer, DPI};
+use amatl::render::{anchor_offsets, content_rect, images, Paper, Renderer, DPI};
 use amatl::text::{layout, to_px, Fonts, Layout};
 use anyhow::{anyhow, Result};
 use image::{imageops::FilterType, RgbImage};
@@ -96,7 +96,11 @@ pub fn locate(screen: &RgbImage) -> Result<Option<WholePage>> {
     let mut best: Option<(f32, f64, f64, String, RgbImage)> = None;
     for page in &pages {
         let path = Path::new(XOCHITL_DIR).join(&document).join(format!("{page}.rm"));
-        let rendered = match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|d| render(&d, &mut fonts)) {
+        let image_dir = Path::new(XOCHITL_DIR).join(&document).join(page);
+        let rendered = match std::fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|d| render(&d, &mut fonts, Some(&image_dir)))
+        {
             Ok(r) => r,
             Err(e) => {
                 debug!("Whole page: {page} not rendered: {e}");
@@ -222,8 +226,9 @@ fn last_opened_page(document: &str) -> Option<String> {
 }
 
 /// A page from its `.rm` file (v6), at device resolution, on white: grown down (or widened)
-/// to hold its content as xochitl does.
-pub fn render(rm: &[u8], fonts: &mut Fonts) -> Result<RgbImage> {
+/// to hold its content as xochitl does. `image_dir` is the page's folder of images placed on
+/// it (`<document>/<page>/`), if any.
+pub fn render(rm: &[u8], fonts: &mut Fonts, image_dir: Option<&Path>) -> Result<RgbImage> {
     let sc = Scene::parse(rm).map_err(|e| anyhow!("{e}"))?;
     let paper = Paper::of(&sc).unwrap_or(Paper::RM2);
     let text_layout = sc.text.as_ref().map(|t| layout(t, fonts));
@@ -242,6 +247,9 @@ pub fn render(rm: &[u8], fonts: &mut Fonts) -> Result<RgbImage> {
     // The strokes, premultiplied ARGB, over white
     let mut pixmap = Pixmap::new(pw, ph).ok_or_else(|| anyhow!("page of {pw}x{ph} px"))?;
     pixmap.fill(tiny_skia::Color::WHITE);
+    if let Some(dir) = image_dir {
+        draw_images(&mut pixmap, &sc, &r.offsets, pw as f32 / 2.0, dir);
+    }
     let mut ink = Pixmap::new(pw, ph).ok_or_else(|| anyhow!("page of {pw}x{ph} px"))?;
     for (dst, &p) in ink.data_mut().chunks_exact_mut(4).zip(&r.canvas.px) {
         dst.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]);
@@ -258,6 +266,67 @@ pub fn render(rm: &[u8], fonts: &mut Fonts) -> Result<RgbImage> {
         *dst = image::Rgb([c.red(), c.green(), c.blue()]);
     }
     Ok(out)
+}
+
+/// Images placed on the page (pasted, or captured with the capture tool), under the ink.
+fn draw_images(pixmap: &mut Pixmap, sc: &Scene, offsets: &amatl::render::Offsets, centre: f32, dir: &Path) {
+    for (item, o, _) in images(sc, offsets) {
+        let Some(file) = sc.images.get(&item.image.value).map(|r| r.file.value.clone()) else {
+            continue;
+        };
+        let picture = match image::open(dir.join(&file)) {
+            Ok(p) => p.to_rgba8(),
+            Err(e) => {
+                debug!("Whole page: image {file} not drawn: {e}");
+                continue;
+            }
+        };
+        let (w, h) = picture.dimensions();
+        let Some(texture) = to_pixmap(&picture) else {
+            continue;
+        };
+        // The mesh's first triangle gives the mapping from the picture to the page
+        let corners: Vec<_> = item.indices.iter().take(3).filter_map(|&i| item.vertices.get(i as usize)).collect();
+        let [a, b, c] = corners[..] else {
+            continue;
+        };
+        let t = |v: &amatl::format::Vertex| (v.u as f64 * w as f64, v.v as f64 * h as f64);
+        let p = |v: &amatl::format::Vertex| ((centre + v.x + o.0) as f64, (v.y + o.1) as f64);
+        let Some(transform) = affine([t(a), t(b), t(c)], [p(a), p(b), p(c)]) else {
+            continue;
+        };
+        let paint = PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        pixmap.draw_pixmap(0, 0, texture.as_ref(), &paint, transform, None);
+    }
+}
+
+fn to_pixmap(picture: &image::RgbaImage) -> Option<Pixmap> {
+    let mut out = Pixmap::new(picture.width(), picture.height())?;
+    for (dst, p) in out.pixels_mut().iter_mut().zip(picture.pixels()) {
+        *dst = tiny_skia::ColorU8::from_rgba(p[0], p[1], p[2], p[3]).premultiply();
+    }
+    Some(out)
+}
+
+/// The affine transform taking three points `from` to three points `to`.
+fn affine(from: [(f64, f64); 3], to: [(f64, f64); 3]) -> Option<Transform> {
+    let (u1, v1) = (from[1].0 - from[0].0, from[1].1 - from[0].1);
+    let (u2, v2) = (from[2].0 - from[0].0, from[2].1 - from[0].1);
+    let det = u1 * v2 - u2 * v1;
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let (x1, y1) = (to[1].0 - to[0].0, to[1].1 - to[0].1);
+    let (x2, y2) = (to[2].0 - to[0].0, to[2].1 - to[0].1);
+    // [sx kx; ky sy] = [x1 x2; y1 y2] * inverse([u1 u2; v1 v2])
+    let (sx, kx) = ((x1 * v2 - x2 * v1) / det, (x2 * u1 - x1 * u2) / det);
+    let (ky, sy) = ((y1 * v2 - y2 * v1) / det, (y2 * u1 - y1 * u2) / det);
+    let tx = to[0].0 - sx * from[0].0 - kx * from[0].1;
+    let ty = to[0].1 - ky * from[0].0 - sy * from[0].1;
+    Some(Transform::from_row(sx as f32, ky as f32, kx as f32, sy as f32, tx as f32, ty as f32))
 }
 
 /// The page's size: the paper, grown down past content below its bottom (and widened when
@@ -471,6 +540,14 @@ mod tests {
         let page = grid(&["#..#", ".##.", "#...", "...."]);
         let screen = grid(&["..##..", ".#....", "......"]);
         assert_eq!(screen.find_in(&page), (1.0, -1, 1));
+    }
+
+    #[test]
+    fn maps_three_points_onto_three_points() {
+        let t = affine([(0.0, 0.0), (10.0, 0.0), (0.0, 20.0)], [(5.0, 7.0), (25.0, 7.0), (5.0, 47.0)]).unwrap();
+        let mut p = [tiny_skia::Point::from_xy(10.0, 20.0)];
+        t.map_points(&mut p);
+        assert_eq!((p[0].x, p[0].y), (25.0, 47.0));
     }
 
     #[test]

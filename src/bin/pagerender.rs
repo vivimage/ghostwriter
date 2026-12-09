@@ -38,7 +38,9 @@ fn main() -> Result<()> {
             ghostwriter::xochitl_fonts::ensure("/usr/bin/xochitl".as_ref(), whole_page::FONTS_DIR.as_ref())?;
             let mut fonts = amatl::text::Fonts::new(whole_page::FONTS_DIR);
             let t = Instant::now();
-            let img = whole_page::render(&std::fs::read(rm)?, &mut fonts)?;
+            // Images placed on the page are in the folder named like the page file
+            let dir = std::path::Path::new(rm).with_extension("");
+            let img = whole_page::render(&std::fs::read(rm)?, &mut fonts, Some(&dir))?;
             println!("{}x{} in {:?}", img.width(), img.height(), t.elapsed());
             img.save(out)?;
         }
