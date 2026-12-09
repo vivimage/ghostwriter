@@ -25,6 +25,9 @@ log = "0.4.22"
 figment = { version = "0.10", features = ["toml", "env"] }
 toml = "0.8"
 warp = "0.3"
+# Rendering a page from its .rm file (whole-page capture)
+amatl = { git = "https://github.com/er-azh/amatl", rev = "faa2cb5" }
+skrifa = "0.49"
 
 [lib]
 name = "ghostwriter"
@@ -33,6 +36,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "ghostwriter"
 path = "src/main.rs"
+
+[[bin]]
+name = "pagerender"
+path = "src/bin/pagerender.rs"
 
 [[bin]]
 name = "experiment"

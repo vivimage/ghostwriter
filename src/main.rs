@@ -119,6 +119,12 @@ pub struct Args {
     #[serde(skip_serializing_if = "is_false")]
     stream: bool,
 
+    /// Send the model only the screen, not the whole page it is part of
+    /// (on a page that reaches past the screen, rendered from the notebook's file)
+    #[arg(long)]
+    #[serde(skip_serializing_if = "is_false")]
+    no_whole_page: bool,
+
     /// Input PNG file for testing
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -19,3 +19,5 @@ pub mod stroke_plan;
 pub mod touch;
 pub mod util;
 pub mod web_server;
+pub mod whole_page;
+pub mod xochitl_fonts;

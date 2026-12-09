@@ -270,6 +270,26 @@ pub async fn progress_task(
     Ok(())
 }
 
+/// Where the whole page is saved next to the screenshot: `shot.png` -> `shot-page.png`.
+fn whole_page_path(screenshot: &str) -> String {
+    match screenshot.strip_suffix(".png") {
+        Some(stem) => format!("{stem}-page.png"),
+        None => format!("{screenshot}-page.png"),
+    }
+}
+
+/// What the model is told about the whole page, sent between it and the screen.
+fn whole_page_note(found: &crate::whole_page::WholePage) -> String {
+    format!(
+        "The image above is the whole page the user is writing on, rendered from the notebook's file. \
+         The page is longer than the screen: the screen shows only rows {} to {} of this image, so the \
+         page can hold more above or below. The next image is the screen as it is now. Read and answer \
+         the page as a whole, but whatever you draw or type goes on the screen, and coordinates refer to \
+         the screen image. Where the two images differ, the screen is newer.",
+        found.screen_top, found.screen_bottom
+    )
+}
+
 /// Task that processes a trigger: screenshot → LLM → tool execution
 pub async fn processing_task(
     config: Config,
@@ -293,6 +313,7 @@ pub async fn processing_task(
     let screenshot_path = config.save_screenshot.clone();
     // The page as the user left it, for working out where typed text can go
     let mut page = None;
+    let mut whole_page_task = None;
     let base64_image = if let Some(input_png) = &config.input_png {
         BASE64_STANDARD.encode(std::fs::read(input_png)?)
     } else {
@@ -308,6 +329,12 @@ pub async fn processing_task(
             screenshot.save_image(save_screenshot)?;
         }
         page = screenshot.pixels().map(Ink::from_image);
+        // The whole page the screen is part of, worked out while the cursor is placed below
+        if !config.no_whole_page && !config.is_test_mode() {
+            if let Some(screen) = screenshot.pixels().cloned() {
+                whole_page_task = Some(tokio::task::spawn_blocking(move || crate::whole_page::locate(&screen)));
+            }
+        }
         screenshot.base64()?
     };
 
@@ -403,9 +430,36 @@ pub async fn processing_task(
         prompt.push_str(&seg_desc);
     }
 
+    // The whole page, when it holds more than the screen shows
+    let whole_page = match whole_page_task {
+        Some(task) => match task.await {
+            Ok(Ok(Some(found))) if found.reaches_past_screen() => Some(found),
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => {
+                info!("Whole page: not found ({e}); sending the screen only");
+                None
+            }
+            Err(e) => {
+                info!("Whole page: task failed ({e}); sending the screen only");
+                None
+            }
+        },
+        None => None,
+    };
+
     // Prepare engine
     let mut engine_guard = engine.lock().await;
     engine_guard.clear_content();
+    if let Some(found) = &whole_page {
+        let png = found.png()?;
+        if let Some(save_screenshot) = &config.save_screenshot {
+            let path = whole_page_path(save_screenshot);
+            info!("Saving the whole page to {}", path);
+            std::fs::write(&path, &png)?;
+        }
+        engine_guard.add_image_content(&BASE64_STANDARD.encode(&png));
+        engine_guard.add_text_content(&whole_page_note(found));
+    }
     engine_guard.add_image_content(&base64_image);
     engine_guard.add_text_content(&prompt);
 
